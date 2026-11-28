@@ -1,7 +1,7 @@
 import asyncio
 import itertools
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, tzinfo
 from typing import Final
 from unittest.mock import AsyncMock, patch
@@ -1323,12 +1323,23 @@ async def test_a_previous_response_id_pin_holds_even_when_the_session_pin_is_dec
 class _SuccessSeen(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.seen = asyncio.Event()
+        self.logged: asyncio.Queue[None] = asyncio.Queue()
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self.seen.set()
+        self.logged.put_nowait(None)
+
+
+@pytest.fixture
+def router_successes() -> Iterator[_SuccessSeen]:
+    seen: Final = _SuccessSeen()
+    litellm.callbacks.append(seen)
+    try:
+        yield seen
+    finally:
+        if seen in litellm.callbacks:
+            litellm.callbacks.remove(seen)
 
 
 FROZEN_LATENCY_NOW: Final = datetime(2026, 3, 2, 9, 15, 30)
@@ -1360,9 +1371,9 @@ def _capped_session_router(router_settings: Mapping[str, object]) -> litellm.Rou
     )
 
 
-async def _session_turn(router: litellm.Router, model: str, request_settings: Mapping[str, object]) -> str:
-    seen: Final = _SuccessSeen()
-    litellm.callbacks.append(seen)
+async def _session_turn(
+    router: litellm.Router, successes: _SuccessSeen, model: str, request_settings: Mapping[str, object]
+) -> str:
     try:
         response: Final = await router.acompletion(
             model=model,
@@ -1370,10 +1381,9 @@ async def _session_turn(router: litellm.Router, model: str, request_settings: Ma
             metadata={"session_id": "capped-session"},
             **request_settings,
         )
-        await asyncio.wait_for(seen.seen.wait(), timeout=10)
+        await asyncio.wait_for(successes.logged.get(), timeout=10)
         return response._hidden_params["model_id"]
     finally:
-        litellm.callbacks.remove(seen)
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
 
 
@@ -1436,13 +1446,14 @@ LATENCY_SESSION: Final = {
     ],
 )
 async def test_a_session_moves_off_its_pin_only_when_latency_routing_finds_the_pin_exhausted(
+    router_successes: _SuccessSeen,
     router_settings: Mapping[str, object],
     models: tuple[str, str],
     second_turn_settings: Mapping[str, object],
     moves: bool,
 ):
     router: Final = _capped_session_router(router_settings)
-    first: Final = await _session_turn(router, models[0], {})
-    second: Final = await _session_turn(router, models[1], second_turn_settings)
+    first: Final = await _session_turn(router, router_successes, models[0], {})
+    second: Final = await _session_turn(router, router_successes, models[1], second_turn_settings)
     assert {first, second} <= {"A", "B"}
     assert (second != first) is moves

@@ -1845,12 +1845,17 @@ async def test_workers_sharing_redis_skip_a_deployment_their_successes_filled_to
     second: Final = _worker(redis_cache, clock)
     deployments: Final = _capped_deployments({"rpm": 3})
     await _log_successes(second, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
+    await _log_successes(first, SLOW_SPARE_ID, 1, seconds=50.0, sync_mode=sync_mode)
     await _log_successes(first, FAST_CAPPED_ID, 2, seconds=1.0, sync_mode=sync_mode)
     await _log_successes(second, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode)
 
     expected: Final = SLOW_SPARE_ID if shared else FAST_CAPPED_ID
     assert await _picked(first, deployments, sync_mode) == expected
     assert await _picked(second, deployments, sync_mode) == expected
+
+    await _log_successes(first, FAST_CAPPED_ID, 1, seconds=1.0, sync_mode=sync_mode)
+
+    assert await _picked(first, deployments, sync_mode) == SLOW_SPARE_ID
 
 
 @pytest.mark.asyncio
