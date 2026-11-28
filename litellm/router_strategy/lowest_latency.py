@@ -1,11 +1,13 @@
 #### What this does ####
 #   picks based on response time (for streaming, this is time to first token)
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from functools import partial
+from itertools import chain
 from math import ceil, isfinite
-from typing import TYPE_CHECKING, Any, Final
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import Field
 
@@ -25,6 +27,7 @@ from litellm.litellm_core_utils.deployment_pricing import deployment_backend_mod
 from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
@@ -71,6 +74,99 @@ def _ttft_seconds(elapsed: timedelta | float) -> float:
     return float(elapsed)
 
 
+SHARED_USAGE_TTL_SECONDS: Final = 60
+_SHARED_USAGE_KEY_PREFIX: Final = "lowest_latency_usage"
+_NO_SHARED_USAGE: Final[Mapping[str, tuple[float, float]]] = MappingProxyType({})
+
+
+def _local_now() -> datetime:
+    return datetime.now()
+
+
+def _precise_minute(now: datetime) -> str:
+    return now.strftime("%Y-%m-%d-%H-%M")
+
+
+def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: Literal["tpm", "rpm"]) -> str:
+    """Length-prefixing the group keeps keys unambiguous when a group or deployment id contains ``:``."""
+    return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
+
+
+def _declares_limit(deployment: object) -> bool:
+    found: Final = require_get(deployment)
+    sections: Final = (found, require_get(found.get("litellm_params", {})), require_get(found.get("model_info", {})))
+    return any(section.get("tpm") or section.get("rpm") for section in sections)
+
+
+def _limited_deployment_ids(deployments: Sequence[object]) -> tuple[str, ...]:
+    return tuple(
+        str(subscript(subscript(deployment, "model_info"), "id"))
+        for deployment in deployments
+        if _declares_limit(deployment)
+    )
+
+
+def _shared_usage_read_keys(model_group: str, deployment_ids: Sequence[str], minute: str) -> tuple[str, ...]:
+    return tuple(
+        chain.from_iterable(
+            (
+                _shared_usage_key(model_group, deployment_id, minute, "tpm"),
+                _shared_usage_key(model_group, deployment_id, minute, "rpm"),
+            )
+            for deployment_id in deployment_ids
+        )
+    )
+
+
+def _shared_count(value: object) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str | bytes):
+        try:
+            return float(value)
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _shared_usage_from(
+    model_group: str, deployment_ids: Sequence[str], minute: str, values: object
+) -> Mapping[str, tuple[float, float]]:
+    if not isinstance(values, dict):
+        return _NO_SHARED_USAGE
+    return MappingProxyType(
+        {
+            deployment_id: (
+                _shared_count(values.get(_shared_usage_key(model_group, deployment_id, minute, "tpm"))),
+                _shared_count(values.get(_shared_usage_key(model_group, deployment_id, minute, "rpm"))),
+            )
+            for deployment_id in deployment_ids
+        }
+    )
+
+
+def _shared_increments(
+    model_group: str, deployment_id: str, minute: str, total_tokens: int
+) -> tuple[RedisPipelineIncrementOperation, ...]:
+    rpm: Final = RedisPipelineIncrementOperation(
+        key=_shared_usage_key(model_group, deployment_id, minute, "rpm"),
+        increment_value=1,
+        ttl=SHARED_USAGE_TTL_SECONDS,
+    )
+    if total_tokens == 0:
+        return (rpm,)
+    return (
+        rpm,
+        RedisPipelineIncrementOperation(
+            key=_shared_usage_key(model_group, deployment_id, minute, "tpm"),
+            increment_value=total_tokens,
+            ttl=SHARED_USAGE_TTL_SECONDS,
+        ),
+    )
+
+
 def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
     """A streamed clip the caller hung up on lasted as long as they listened, not as long as the deployment took."""
     return (
@@ -84,9 +180,84 @@ class LowestLatencyLoggingHandler(CustomLogger):
     logged_success: int = 0
     logged_failure: int = 0
 
-    def __init__(self, router_cache: DualCache, routing_args: dict = {}):
+    def __init__(
+        self,
+        router_cache: DualCache,
+        routing_args: dict = {},
+        clock: Callable[[], datetime] = _local_now,
+    ):
         self.router_cache = router_cache
         self.routing_args = RoutingArgs(**routing_args)
+        self.clock: Final = clock
+
+    def _increment_shared_usage(self, model_group: str, deployment_id: str, minute: str, total_tokens: int) -> None:
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None:
+            return
+        try:
+            for increment in _shared_increments(model_group, deployment_id, minute, total_tokens):
+                redis_cache.increment_cache(increment["key"], int(increment["increment_value"]), ttl=increment["ttl"])
+        except Exception as e:  # noqa: BLE001  # shared usage that cannot be written leaves this worker's own count
+            verbose_logger.debug("lowest_latency: shared usage was not recorded - %s", e)
+
+    async def _async_increment_shared_usage(
+        self, model_group: str, deployment_id: str, minute: str, total_tokens: int
+    ) -> None:
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None:
+            return
+        try:
+            await redis_cache.async_increment_pipeline(
+                list(_shared_increments(model_group, deployment_id, minute, total_tokens))
+            )
+        except Exception as e:  # noqa: BLE001  # see _increment_shared_usage
+            verbose_logger.debug("lowest_latency: shared usage was not recorded - %s", e)
+
+    def _shared_usage(
+        self, model_group: str, deployments: Sequence[object], minute: str
+    ) -> Mapping[str, tuple[float, float]]:
+        redis_cache: Final = self.router_cache.redis_cache
+        deployment_ids: Final = _limited_deployment_ids(deployments)
+        if redis_cache is None or not deployment_ids:
+            return _NO_SHARED_USAGE
+        try:
+            values: Final = redis_cache.batch_get_cache(
+                key_list=list(_shared_usage_read_keys(model_group, deployment_ids, minute))
+            )
+        except Exception as e:  # noqa: BLE001  # an unreadable shared count falls back to this worker's own
+            verbose_logger.debug("lowest_latency: shared usage was not read - %s", e)
+            return _NO_SHARED_USAGE
+        return _shared_usage_from(model_group, deployment_ids, minute, values)
+
+    async def _async_shared_usage(
+        self, model_group: str, deployments: Sequence[object], minute: str
+    ) -> Mapping[str, tuple[float, float]]:
+        redis_cache: Final = self.router_cache.redis_cache
+        deployment_ids: Final = _limited_deployment_ids(deployments)
+        if redis_cache is None or not deployment_ids:
+            return _NO_SHARED_USAGE
+        try:
+            values: Final = await redis_cache.async_batch_get_cache(
+                key_list=list(_shared_usage_read_keys(model_group, deployment_ids, minute))
+            )
+        except Exception as e:  # noqa: BLE001  # see _shared_usage
+            verbose_logger.debug("lowest_latency: shared usage was not read - %s", e)
+            return _NO_SHARED_USAGE
+        return _shared_usage_from(model_group, deployment_ids, minute, values)
+
+    async def async_deployment_within_limits(
+        self, model_group: str, deployment: Mapping[str, object], messages: object, input: object
+    ) -> bool:
+        """Whether a pick among ``deployment`` alone, as a pin leaves it, would still offer it."""
+        return (
+            await self.async_get_available_deployments(
+                model_group,
+                [dict(deployment)],
+                messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as the strategy step passes them
+                input,  # pyright: ignore[reportArgumentType]  # same
+            )
+            is not None
+        )
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
@@ -126,10 +297,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
+                precise_minute: Final = _precise_minute(self.clock())
 
                 response_ms = end_time - start_time
                 if isinstance(response_ms, timedelta):
@@ -217,6 +385,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 self.router_cache.set_cache(
                     key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
                 )  # reset map within window
+                self._increment_shared_usage(model_group, id, precise_minute, total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -335,10 +504,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 """
                 latency_key: Final = f"{model_group}_map"
 
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
+                precise_minute: Final = _precise_minute(self.clock())
 
                 response_ms = end_time - start_time
                 if isinstance(response_ms, timedelta):
@@ -429,6 +595,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 await self.router_cache.async_set_cache(
                     key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
                 )  # reset map within window
+                await self._async_increment_shared_usage(model_group, id, precise_minute, total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -446,6 +613,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
         input: str | list | None = None,
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
+        *,
+        shared_usage: Mapping[str, tuple[float, float]] = _NO_SHARED_USAGE,
+        usage_minute: str | None = None,
     ):
         """Common logic for both sync and async get_available_deployments"""
 
@@ -455,10 +625,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         _latency_per_deployment: Final = {}
         lowest_latency = float("inf")
 
-        current_date: Final = datetime.now().strftime("%Y-%m-%d")
-        current_hour: Final = datetime.now().strftime("%H")
-        current_minute: Final = datetime.now().strftime("%M")
-        precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
+        precise_minute: Final = usage_minute or _precise_minute(self.clock())
 
         deployment = None
 
@@ -514,8 +681,11 @@ class LowestLatencyLoggingHandler(CustomLogger):
             )
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
-            item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
-            item_tpm = item_map.get(precise_minute, {}).get("tpm", 0)
+            local_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
+            local_tpm = item_map.get(precise_minute, {}).get("tpm", 0)
+            shared = shared_usage.get(str(item))
+            item_rpm = local_rpm if shared is None else max(local_rpm, shared[1])
+            item_tpm = local_tpm if shared is None else max(local_tpm, shared[0])
 
             ttft_samples = _usable_latency_samples(item_ttft_latency)
             use_ttft = (
@@ -586,6 +756,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         request_count_dict: Final = (
             await self.router_cache.async_get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
         )
+        minute: Final = _precise_minute(self.clock())
 
         return self._get_available_deployments(
             model_group,
@@ -594,6 +765,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
             input,
             request_kwargs,
             request_count_dict,
+            shared_usage=await self._async_shared_usage(model_group, healthy_deployments, minute),
+            usage_minute=minute,
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -613,6 +786,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
         parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(request_kwargs)
         request_count_dict = self.router_cache.get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
+        minute: Final = _precise_minute(self.clock())
 
         return self._get_available_deployments(
             model_group,
@@ -621,4 +795,6 @@ class LowestLatencyLoggingHandler(CustomLogger):
             input,
             request_kwargs,
             request_count_dict,
+            shared_usage=self._shared_usage(model_group, healthy_deployments, minute),
+            usage_minute=minute,
         )

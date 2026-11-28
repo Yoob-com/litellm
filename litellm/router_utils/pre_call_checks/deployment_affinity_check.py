@@ -13,8 +13,8 @@ where routing to a consistent deployment is still beneficial.
 """
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
-from typing import Final, TypeVar, cast
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Final, NamedTuple, Protocol, TypeVar, cast
 
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -44,6 +44,24 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypes
 
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
+
+
+class SessionPinAdmits(Protocol):
+    def __call__(
+        self,
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: Sequence[AllMessageValues] | None,
+        request_kwargs: Mapping[str, object],
+    ) -> Awaitable[bool]: ...
+
+
+class _SessionPin(NamedTuple):
+    deployment: dict[str, object] | None  # mutable-ok: the healthy deployment itself, returned in the filter's list
+    declined_id: str | None
+
+
+_NO_SESSION_PIN: Final = _SessionPin(deployment=None, declined_id=None)
 
 
 class DeploymentAffinityCacheValue(TypedDict, closed=True):
@@ -119,8 +137,10 @@ class DeploymentAffinityCheck(CustomLogger):
         model_group_affinity_config: dict[str, list[str]] | None = None,
         is_priority_group: Callable[[str], bool] | None = None,
         session_affinity_repin_on_failover: bool = False,
+        session_pin_admits: SessionPinAdmits | None = None,
     ):
         super().__init__()
+        self.session_pin_admits: Final = session_pin_admits
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -455,45 +475,22 @@ class DeploymentAffinityCheck(CustomLogger):
         )
 
         # 2) Session-id -> deployment affinity
-        if session_affinity_active:
-            session_id: Final = self._get_session_id_from_request_kwargs(request_kwargs=request_kwargs)
-            if session_id is not None:
-                session_cache_key: Final = self.get_session_affinity_cache_key(
-                    model_group=stable_model_map_key, session_id=session_id, user_key=user_key
-                )
-                session_cache_result: Final = (
-                    await self._read_shared_session_pin(
-                        session_cache_key,
-                        self._get_marker_session_affinity_ttl(request_kwargs) or self.ttl_seconds,
-                        parent_otel_span,
-                    )
-                    if self.session_affinity_repin_on_failover
-                    else await self.pins.get(session_cache_key)
-                )
-
-                session_model_id: str | None = None
-                if isinstance(session_cache_result, dict):
-                    session_model_id = cast(str | None, session_cache_result.get("model_id"))
-                elif isinstance(session_cache_result, str):
-                    session_model_id = session_cache_result
-
-                if session_model_id and session_model_id not in failed_deployment_ids:
-                    session_deployment: Final = self._find_deployment_by_model_id(
-                        healthy_deployments=typed_healthy_deployments,
-                        model_id=session_model_id,
-                    )
-                    if session_deployment is not None:
-                        verbose_router_logger.debug(
-                            "DeploymentAffinityCheck: session-id affinity hit -> deployment=%s session_id=%s",
-                            session_model_id,
-                            session_id,
-                        )
-                        return [session_deployment]
-                    else:
-                        verbose_router_logger.debug(
-                            "DeploymentAffinityCheck: session-id pinned deployment=%s not found in healthy_deployments",
-                            session_model_id,
-                        )
+        session_pin: Final = (
+            await self._session_pin(
+                model,
+                stable_model_map_key,
+                typed_healthy_deployments,
+                messages,
+                request_kwargs,
+                user_key,
+                failed_deployment_ids,
+                parent_otel_span,
+            )
+            if session_affinity_active
+            else _NO_SESSION_PIN
+        )
+        if session_pin.deployment is not None:
+            return [session_pin.deployment]
 
         # 3) User key -> deployment affinity
         if not enable_user_key:
@@ -512,7 +509,7 @@ class DeploymentAffinityCheck(CustomLogger):
             # Backwards / safety: allow raw string values.
             model_id = cache_result
 
-        if not model_id or model_id in failed_deployment_ids:
+        if not model_id or model_id in failed_deployment_ids or model_id == session_pin.declined_id:
             return typed_healthy_deployments
 
         deployment = self._find_deployment_by_model_id(
@@ -532,6 +529,63 @@ class DeploymentAffinityCheck(CustomLogger):
             self._shorten_for_logs(self._hash_user_key(user_key)),
         )
         return [deployment]
+
+    async def _session_pin(
+        self,
+        model: str,
+        stable_model_map_key: str,
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: CustomLogger deployment-list contract
+        messages: Sequence[AllMessageValues] | None,
+        request_kwargs: Mapping[str, object],
+        user_key: str | None,
+        failed_deployment_ids: frozenset[str],
+        parent_otel_span: Span | None,
+    ) -> _SessionPin:
+        """The session's pinned deployment, or the id of a pin ``session_pin_admits`` declined, which the
+        caller-key pin then skips too so a declined session falls through to the healthy deployments."""
+        session_id: Final = self._get_session_id_from_request_kwargs(request_kwargs=request_kwargs)
+        if session_id is None:
+            return _NO_SESSION_PIN
+        session_cache_key: Final = self.get_session_affinity_cache_key(
+            model_group=stable_model_map_key, session_id=session_id, user_key=user_key
+        )
+        session_cache_result: Final = (
+            await self._read_shared_session_pin(
+                session_cache_key,
+                self._get_marker_session_affinity_ttl(request_kwargs) or self.ttl_seconds,
+                parent_otel_span,
+            )
+            if self.session_affinity_repin_on_failover
+            else await self.pins.get(session_cache_key)
+        )
+        session_model_id: Final = self._pinned_model_id(session_cache_result)
+        if not session_model_id or session_model_id in failed_deployment_ids:
+            return _NO_SESSION_PIN
+        session_deployment: Final = self._find_deployment_by_model_id(
+            healthy_deployments=healthy_deployments,
+            model_id=session_model_id,
+        )
+        if session_deployment is None:
+            verbose_router_logger.debug(
+                "DeploymentAffinityCheck: session-id pinned deployment=%s not found in healthy_deployments",
+                session_model_id,
+            )
+            return _NO_SESSION_PIN
+        if self.session_pin_admits is not None and not await self.session_pin_admits(
+            model, session_deployment, messages, request_kwargs
+        ):
+            verbose_router_logger.debug(
+                "DeploymentAffinityCheck: session-id pinned deployment=%s declined for this request session_id=%s",
+                session_model_id,
+                session_id,
+            )
+            return _SessionPin(deployment=None, declined_id=session_model_id)
+        verbose_router_logger.debug(
+            "DeploymentAffinityCheck: session-id affinity hit -> deployment=%s session_id=%s",
+            session_model_id,
+            session_id,
+        )
+        return _SessionPin(deployment=session_deployment, declined_id=None)
 
     async def _read_shared_session_pin(
         self, cache_key: PinKey, ttl_seconds: int, parent_otel_span: Span | None

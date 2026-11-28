@@ -17,7 +17,8 @@ which outcome callbacks the Python router would still have running for a request
 router core.
 """
 
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Final
@@ -44,6 +45,7 @@ from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.router_strategy.base_routing_strategy import BaseRoutingStrategy
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
+from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler
 from litellm.router_utils.global_callback_holders import (
     live_check_owners,
     routers_holding_global_callbacks,
@@ -70,7 +72,10 @@ if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.global_callback_holders import GlobalCallbackHolder
+    from litellm.types.llms.openai import AllMessageValues
     from litellm.types.router import Deployment
+
+_STRATEGY_STATE_NAME: Final[ContextVar[str | None]] = ContextVar("strategy_state_name", default=None)
 
 _AFFINITY_CHECKS: Final = (
     "deployment_affinity",
@@ -128,8 +133,10 @@ class OptionalChecks:
         hosted: "HostRegistry",
         ctx: object,
         arguments: Mapping[str, object],
+        strategy_of: Callable[[str, Mapping[str, object]], tuple[str | None, object]],
     ) -> None:
         self._owner: Final = owner
+        self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
         self._usage: Final = usage
@@ -235,7 +242,29 @@ class OptionalChecks:
             model_group_affinity_config=self.model_group_affinity_config,
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
+            session_pin_admits=self._session_pin_admits,
         )
+
+    async def _session_pin_admits(
+        self,
+        model_group: str,
+        deployment: Mapping[str, object],
+        messages: "Sequence[AllMessageValues] | None",
+        request_kwargs: Mapping[str, object],
+    ) -> bool:
+        """A session pin holds unless latency-based routing, the request's effective strategy, would
+        skip the pinned deployment for its tpm/rpm limits; a check that fails keeps the pin."""
+        name: Final = _STRATEGY_STATE_NAME.get() or model_group
+        try:
+            strategy, selector = self._strategy_of(name, request_kwargs)
+            if strategy != "latency-based-routing" or not isinstance(selector, LowestLatencyLoggingHandler):
+                return True
+            return await selector.async_deployment_within_limits(
+                name, deployment, messages, request_kwargs.get("input")
+            )
+        except Exception as error:  # noqa: BLE001  # an unreadable limit keeps the pin, as before the check
+            verbose_router_logger.debug("Session pin capacity check failed: %s", error)
+            return True
 
     def _own(self, callback: CustomLogger) -> None:
         if self.optional_callbacks is None:
@@ -778,6 +807,7 @@ class RustOptionalChecks:
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
         narrowed: Final = _request_with_failed_ids(request, step)
+        pick_name: Final = _STRATEGY_STATE_NAME.set(str(step.get("model")))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(
                 str(step.get("model_group")),
@@ -787,6 +817,8 @@ class RustOptionalChecks:
             )
         except Exception as error:  # noqa: BLE001  # handed to the Rust core as the try's failure
             return attempt_failure(error), error
+        finally:
+            _STRATEGY_STATE_NAME.reset(pick_name)
         # A filter's pin lands on the request kwargs the pick goes on to read.
         if narrowed is not request and narrowed.get(_ENCRYPTED_PIN) and isinstance(request, dict):
             request[_ENCRYPTED_PIN] = True  # rebind-ok: the request dict the pick goes on to read
